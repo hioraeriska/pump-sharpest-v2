@@ -4,6 +4,13 @@
 import { createInterface } from "node:readline";
 
 const SOL = 1e9;
+// Order plumbing limits (not strategy thresholds): cap orders per batch, keep a
+// cash buffer unspent, and bound acceptable slippage on each side.
+const MAX_ORDERS_PER_BATCH = 12;
+const MIN_ORDER_SOL = 0.0105;
+const MAX_CASH_FRACTION = 0.98;
+const BUY_SLIPPAGE_BPS = 500;
+const SELL_SLIPPAGE_BPS = 800;
 const P = {
   runReserveMin: 1, runBuyShare: 0.7, runBuyers: 6, runNetMin: 0.8,
   runStakeCapFrac: 0.9, runStakeMax: 0.05, runAgeMax: 30, runupMax: 6,
@@ -47,6 +54,10 @@ function mintOf(id: string, slot: number): Mint {
   }
   return m;
 }
+
+// Trailing window (in slots) over which buy/sell flow is summarised for both
+// exit checks and entry scoring; a single named value keeps the two in sync.
+const FLOW_WINDOW_SLOTS = 60;
 
 function recentFlow(m: Mint, slot: number, window: number) {
   let buy = 0, sell = 0; const buyers = new Set<string>();
@@ -135,9 +146,10 @@ function handleBatch(msg: any): any[] {
   prune(slot);
 
   const buy = (mint: string, sol: number, sleeve: string) => {
-    if (orders.length >= 12 || sol < 0.0105 || sol > cashSol * 0.98) return false;
+    if (orders.length >= MAX_ORDERS_PER_BATCH || sol < MIN_ORDER_SOL
+        || sol > cashSol * MAX_CASH_FRACTION) return false;
     orders.push({ side: "buy", client_id: `b${seqOut++}`, mint,
-      quote_lamports: String(Math.floor(sol * SOL)), max_slippage_bps: 500 });
+      quote_lamports: String(Math.floor(sol * SOL)), max_slippage_bps: BUY_SLIPPAGE_BPS });
     cashSol -= sol;
     let meta = posMeta.get(mint);
     if (!meta) {
@@ -150,9 +162,9 @@ function handleBatch(msg: any): any[] {
   };
   const sellAll = (mint: string, tokens: number) => {
     const meta = posMeta.get(mint);
-    if (meta?.pendingSell || orders.length >= 12) return;
+    if (meta?.pendingSell || orders.length >= MAX_ORDERS_PER_BATCH) return;
     orders.push({ side: "sell", client_id: `s${seqOut++}`, mint,
-      token_amount: String(Math.floor(tokens)), max_slippage_bps: 800 });
+      token_amount: String(Math.floor(tokens)), max_slippage_bps: SELL_SLIPPAGE_BPS });
     if (meta) meta.pendingSell = true;
   };
 
@@ -165,7 +177,7 @@ function handleBatch(msg: any): any[] {
     const ratio = valueSol / p.costSol;
     if (ratio > meta.peakRatio) meta.peakRatio = ratio;
     const heldSlots = slot - meta.entrySlot;
-    const flow = recentFlow(m, slot, 60);
+    const flow = recentFlow(m, slot, FLOW_WINDOW_SLOTS);
     if (m.complete) { sellAll(p.mint, p.tokens); continue; }
     if (meta.sleeve === "pacer") {
       if (ratio >= 1.08 || ratio <= 0.96 || heldSlots > 180) sellAll(p.mint, p.tokens);
@@ -176,7 +188,7 @@ function handleBatch(msg: any): any[] {
       if (heldSlots > 600) { sellAll(p.mint, p.tokens); continue; }
       if (ratio >= 1.12 && !meta.pendingSell) {
         orders.push({ side: "sell", client_id: `s${seqOut++}`, mint: p.mint,
-          token_amount: String(Math.floor(p.tokens * 0.5)), max_slippage_bps: 800 });
+          token_amount: String(Math.floor(p.tokens * 0.5)), max_slippage_bps: SELL_SLIPPAGE_BPS });
         meta.banked = true;
         continue;
       }
@@ -187,7 +199,10 @@ function handleBatch(msg: any): any[] {
     }
   }
 
-  // Entries: score touched, unheld candidates.
+  // Entries: score touched, unheld candidates. Sleeves, in priority order:
+  // "run" = tail-ignition probe on very young mints with heavy first-slot buying;
+  // "pacer" = small guardrail trades that keep round-trip count progressing.
+  // Scoring only ranks candidates; stake sizing is set per sleeve below.
   const openCount = () => new Set([...held.keys(), ...posMeta.keys()]).size;
   type Cand = { id: string; score: number; stake: number; sleeve: string };
   const cands: Cand[] = [];
@@ -197,7 +212,7 @@ function handleBatch(msg: any): any[] {
     if (m.complete || m.price <= 0 || m.reserve < P.pacerReserveMin) continue;
     if (m.cycles >= P.cyclesMax || slot - m.lastExitSlot < P.reentryCooldown) continue;
     const age = slot - m.firstSlot;
-    const flow = recentFlow(m, slot, 60);
+    const flow = recentFlow(m, slot, FLOW_WINDOW_SLOTS);
     const capOrder = m.reserve * 0.01;
     const runup = m.firstPrice > 0 ? m.price / m.firstPrice : 1;
     if (age <= 3 && m.fsb >= 25 && flow.share >= 0.7 && m.reserve >= 6 && runup <= 8) {
@@ -218,7 +233,7 @@ function handleBatch(msg: any): any[] {
     const gap = c.sleeve === "pacer" ? 60 : 0;
     if (slot - lastEntrySlot < gap) continue;
     if (c.sleeve === "pacer" && openCount() >= 4) continue;
-    if (c.stake < 0.0105) continue;
+    if (c.stake < MIN_ORDER_SOL) continue;
     if (buy(c.id, c.stake, c.sleeve)) lastEntrySlot = slot;
   }
   return orders;
